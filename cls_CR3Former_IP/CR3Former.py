@@ -128,6 +128,12 @@ class Attention(nn.Module):
         self.dim = dim
         self.nn1 = nn.Linear(dim, dim)
         self.do1 = nn.Dropout(dropout)
+        self.head_weights = nn.Parameter(
+            torch.zeros(self.heads)
+        )
+        self.learnable_shift = LearnableShift(max_shift=2)
+        # Learnable coefficient for cumulative constraint
+        self.constraint_scale = nn.Parameter(torch.ones(1))
 
     def differential_attention(self, scores):##差分计算
         diff_scores = scores[:, 1:] - scores[:, :-1]
@@ -140,9 +146,11 @@ class Attention(nn.Module):
         qkv = self.to_qkv(x).chunk(3, dim=-1)  # gets q = Q = Wq matmul x1, k = Wk mm x2, v = Wv mm x3
         q, k, v = map(lambda t: rearrange(t, 'b n (h d) -> b h n d', h=h), qkv)  # split into multi head attentions
 
-        dots1 = torch.einsum('bhid,bhjd->bhij', q, k) * self.scale  ##torch.Size([64, 8, 5, 5])
-        dots2 = self.differential_attention(dots1) * self.scale
+        # dots1 = torch.einsum('bhid,bhjd->bhij', q, k)
+        dots1 = torch.einsum('bhid,bhjd->bhij', q, k) *self.scale ##torch.Size([64, 8, 5, 5])
+        dots2 = self.differential_attention(dots1)
         dots = dots1 - dots2
+        # dots = dots1 + dots2
         mask_value = -torch.finfo(dots.dtype).max
 
         if mask is not None:
@@ -152,22 +160,38 @@ class Attention(nn.Module):
             dots.masked_fill_(~mask, float('-inf'))
             del mask
 
-        S = dots[:, 0]  ##torch.Size([64, 5, 5])
+        # S = (dots[:, 7]  +dots[:, 6]+dots[:, 5]+dots[:, 4]+dots[:, 3]+dots[:, 2]+dots[:, 1]+dots[:, 0])/8#torch.Size([64, 5, 5])
+        # S = dots[:, 0]
+        head_weights = torch.softmax(
+            self.head_weights, dim=0
+        )  # [H]
         # S = torch.tanh_(S) ##torch.Size([64, 5, 5])
-        # m = nn.Mish()
-        # S = m(S)
-        m = nn.Softplus()
+        S = torch.sum(
+            dots * head_weights[None, :, None, None],
+            dim=1
+        )  # [B, N, N]
+        m = nn.Mish()
         S = m(S)
+        # m = nn.Softplus()
+        # S = m(S)
         # k = nn.Softshrink()
         # S = k(S)
         # m = nn.Tanhshrink()
         # S = m(S)
         # S[...,0] = 0
         # S = (1-torch.eye(n))*S
-        S = torch.roll(S, 1, -2)
+        S2 = torch.roll(S, 1, -2)
+        # S2 = zero_padded_shift(S, shift=2, dim=-2)
+        # S2 = self.learnable_shift(S) #可学习的
+        # S2 = torch.roll(S, 2, -2)
         # S[..., 0, :] = 0
-        F1 = torch.cumsum(S, dim=-2)
+        F1 = torch.cumsum(S2, dim=-2)
+        # F1 = torch.sum(S2, dim=-2, keepdim=True)
+        # F1 = torch.mean(S2, dim=-2, keepdim=True)
+        # F1 = torch.cumsum(S, dim=-2)#只累计不滚动
         dots = dots - F1[:, None]
+        # dots = dots - self.constraint_scale * F1[:, None]
+        # dots = dots - S2[:, None]# 只滚动不累计
         attn = dots.softmax(dim=-1)  # follow the softmax,q,d,v equation in the paper [128 8 13 13]
         out = torch.einsum('bhij,bhjd->bhid', attn, v)  # product of v times whatever inside softmax 128 8 13 8
         out = rearrange(out, 'b h n d -> b n (h d)')  # concat heads into one matrix, ready for next encoder block
@@ -177,7 +201,7 @@ class Attention(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, dim, depth, heads, mlp_dim, dropout,pj_dropout):
+    def __init__(self, dim, depth, heads,mlp_dim, dropout):
         super().__init__()
         self.layers = nn.ModuleList([])
         for _ in range(depth):
@@ -189,10 +213,85 @@ class Transformer(nn.Module):
             ]))
 
     def forward(self, x, mask=None):
-        for attention, mlp in self.layers:
+        for attention,mlp in self.layers:
             x = attention(x, mask=mask)  # go to attention
             x = mlp(x)  # go to MLP_Block
         return x
+
+def zero_padded_shift(x, shift=2, dim=-2):
+    """
+    Zero-padded shift.
+
+    Args:
+        x: Input tensor [B, N, N]
+        shift: Shift magnitude
+        dim: Shift dimension
+
+    Returns:
+        Shifted tensor with the same shape as x.
+    """
+    dim = dim % x.ndim
+    n = x.size(dim)
+
+    output = torch.zeros_like(x)
+
+    if shift == 0:
+        return x
+
+    if abs(shift) >= n:
+        return output
+
+    src = [slice(None)] * x.ndim
+    dst = [slice(None)] * x.ndim
+
+    if shift > 0:
+        src[dim] = slice(0, n - shift)
+        dst[dim] = slice(shift, n)
+
+    else:
+        k = -shift
+        src[dim] = slice(k, n)
+        dst[dim] = slice(0, n - k)
+
+    output[tuple(dst)] = x[tuple(src)]
+
+    return output
+
+class LearnableShift(nn.Module):
+    def __init__(self, max_shift=2):
+        super().__init__()
+
+        self.shifts = list(range(-max_shift, max_shift + 1))
+
+        # Learnable shift weights
+        self.shift_weights = nn.Parameter(
+            torch.zeros(len(self.shifts))
+        )
+
+    def forward(self, x):
+        """
+        x: [B, N, N]
+        """
+
+        # Normalize learnable weights
+        weights = torch.softmax(
+            self.shift_weights, dim=0
+        )
+
+        # Weighted aggregation of shifted features
+        output = torch.zeros_like(x)
+
+        for i, shift in enumerate(self.shifts):
+
+            shifted_x = zero_padded_shift(
+                x,
+                shift=shift,
+                dim=-2
+            )
+
+            output = output + weights[i] * shifted_x
+
+        return output
 
 NUM_CLASS = 16
 # NUM_CLASS = 15
@@ -200,10 +299,12 @@ NUM_CLASS = 16
 # NUM_CLASS = 20
 # NUM_CLASS = 22
 # NUM_CLASS = 6
+# NUM_CLASS = 14
+# NUM_CLASS = 13
 
 class SSFTTnet(nn.Module):
     def __init__(self, in_channels=1,num_classes=NUM_CLASS, num_tokens=4, dim=64, depth=1, heads=8, mlp_dim=8, dropout=0.1, emb_dropout=0.1,
-                 pj_dropout=0):
+                 ):
         super(SSFTTnet, self).__init__()
         self.L = num_tokens
         self.cT = dim
@@ -246,7 +347,7 @@ class SSFTTnet(nn.Module):
         self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
         self.dropout = nn.Dropout(emb_dropout)
 
-        self.transformer = Transformer(dim, depth, heads, mlp_dim,dropout,pj_dropout)
+        self.transformer = Transformer(dim, depth, heads, mlp_dim,dropout)
 
         self.to_cls_token = nn.Identity()
 
@@ -296,6 +397,8 @@ class SSFTTnet(nn.Module):
         x = self.nn1(x)
         z = y + x
         return z
+        # return x
+        #return y
 
 def cal_time1(model, x):
     with torch.inference_mode():
@@ -308,15 +411,17 @@ def cal_time1(model, x):
 
         print(f"avg time: {sum(time_list[5:]) / len(time_list[5:]):.5f}")
 
+
 if __name__ == '__main__':
     model = SSFTTnet()
     model.eval()
     print(model)
-    input = torch.randn(64, 1, 30, 11, 11)
+    input = torch.randn(64, 1, 30, 11, 11)#ip
+    # input = torch.randn(64, 1, 30, 7, 7)  # lk
+    # input = torch.randn(40, 1, 30, 9, 9)  # fc
+    # input = torch.randn(40, 1, 30, 19, 19)  # hc
     cal_time1(model, input)
     flops, params = profile(model, (input,))
     print('flops: ', str(flops / 1024 ** 3) + 'G', 'params: ', str(params / 1024 ** 2) + 'M')
     y = model(input)
     print(y.size())
-
-
